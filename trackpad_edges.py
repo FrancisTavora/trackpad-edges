@@ -1323,6 +1323,7 @@ class Screens:
         self.ddc_dead = {}            # {bus: timestamp to retry at}
         self.synced = set()           # buses already sent the current level
         self.ddc_fails = {}           # {bus: failed setvcp in a row}
+        self.no_verify = set()        # buses whose monitor can't confirm a write
         self.curve = None             # PanelCurve, loaded on first use
         self.restore_at = []          # times to put the saved level back
         self.saved = load_state() if REMEMBER_BRIGHTNESS else None
@@ -1534,6 +1535,7 @@ class Screens:
                     self._announce(self.names.get(bus, ""))
         self.synced &= buses                      # an unplugged one needs a resync
         self.ddc_fails = {b: n for b, n in self.ddc_fails.items() if b in buses}
+        self.no_verify &= set(buses)
 
     def _announce(self, name):
         """Once per monitor ever: suggest --match-monitors for one we can't rate."""
@@ -1719,18 +1721,30 @@ class Screens:
             log(f"ignoring bus {bus} for {DDC_RETRY_BACKOFF:.0f}s")
 
     def _set_ddc(self, bus, pct):
-        for extra in ([], ["--noverify"]):   # retry without verify if rejected
+        # Some monitors accept the write but fail ddcutil's read-back check
+        # (DDCRC_VERIFY). Remember that per bus so later steps run once, not twice.
+        for extra in ([["--noverify"]] if bus in self.no_verify else [[], ["--noverify"]]):
             try:
-                r = subprocess.run(["ddcutil", "--bus", bus, *extra, "setvcp", "10", str(pct)],
+                r = subprocess.run(["ddcutil", "--bus", bus, *_ddc_fast, *extra, "setvcp", "10", str(pct)],
                                    capture_output=True, text=True, timeout=15)
+                if _ddc_fast and "--skip-ddc-checks" in r.stderr + r.stdout:
+                    _ddc_fast.clear()             # ddcutil before 2.0: no such option
+                    return self._set_ddc(bus, pct)
             except (OSError, subprocess.SubprocessError) as e:
                 log(f"ddcutil could not run: {e}")
                 return False
             if r.returncode == 0:
+                if extra:
+                    self.no_verify.add(bus)
                 return True
-            log(f"ddcutil bus {bus} {extra}: exit {r.returncode}: {(r.stderr or r.stdout).strip()}")
+            if extra or "DDCRC_VERIFY" not in r.stderr + r.stdout:
+                log(f"ddcutil bus {bus} {extra}: exit {r.returncode}: {(r.stderr or r.stdout).strip()}")
         return False
 
+
+# --bus already names the monitor, so ddcutil's own per-call display checks
+# only add latency: a write takes ~70 ms instead of 200-700 ms.
+_ddc_fast = ["--skip-ddc-checks"]
 
 screens = None
 

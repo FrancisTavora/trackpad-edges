@@ -408,6 +408,41 @@ class MonitorTest(unittest.TestCase):
         announce.assert_called_once_with("GSM:LG HDR 4K:")
         self.assertIn("7", s.synced)
 
+    def test_monitor_that_cannot_verify_is_written_once_after_the_first_time(self):
+        s = te.Screens.__new__(te.Screens)
+        s.no_verify = set()
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            bad = "--noverify" not in cmd
+            return mock.Mock(returncode=1 if bad else 0, stdout="",
+                             stderr="Try errors: DDCRC_VERIFY" if bad else "")
+        with mock.patch.object(te.subprocess, "run", run), mock.patch.object(te, "log") as log:
+            self.assertTrue(s._set_ddc("2", 40))   # verified try fails, then --noverify works
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(s._set_ddc("2", 41))   # remembered: one call
+            self.assertEqual(len(calls), 3)
+            log.assert_not_called()                # the expected failure isn't logged
+        self.assertEqual(s.no_verify, {"2"})
+
+    def test_old_ddcutil_without_skip_ddc_checks_still_works(self):
+        s = te.Screens.__new__(te.Screens)
+        s.no_verify = set()
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if "--skip-ddc-checks" in cmd:
+                return mock.Mock(returncode=1, stdout="", stderr="Unknown option --skip-ddc-checks")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(te, "_ddc_fast", ["--skip-ddc-checks"]), \
+                mock.patch.object(te.subprocess, "run", run), mock.patch.object(te, "log"):
+            self.assertTrue(s._set_ddc("2", 40))
+            self.assertTrue(s._set_ddc("2", 41))
+        self.assertEqual(len(calls), 3)            # tried once with it, never again
+        self.assertNotIn("--skip-ddc-checks", calls[-1])
+
     def test_announce_once(self):
         reset_settings()
         s = te.Screens(start=False)

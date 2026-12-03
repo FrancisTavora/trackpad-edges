@@ -7,6 +7,7 @@ Runs as a root system service so it also works at the login screen.
   - left edge : slide up/down = volume      (needs a logged-in user)
   - right edge: slide up/down = brightness  (laptop screen + DDC/CI monitors,
                                              matched by real brightness in nits)
+  - top edge  : slide right/left = keyboard light up/down
 Touches that start in the top corners are ignored, so the NumberPad
 corner swipes are never affected.
 
@@ -58,12 +59,17 @@ TOUCHPAD_NAME = ""
 # ---- What each edge does: "volume", "brightness" or "none" ----
 LEFT_EDGE = "volume"
 RIGHT_EDGE = "brightness"
+TOP_EDGE = "keyboard_light"
 
 # ---- Touch tunables (fractions of the touchpad size) ----
 EDGE_WIDTH = 0.07        # width of the left/right strips
 TOP_DEAD_ZONE = 0.20     # touches starting in the top 20% are ignored
 ACTIVATION = 0.03        # vertical travel before the first step
 SENSITIVITY = 0.018      # vertical travel per step
+TOP_EDGE_HEIGHT = 0.08   # height of the top strip
+TOP_CORNERS = 0.17       # its left and right ends are left to the NumberPad
+TOP_ACTIVATION = 0.06    # sideways travel before the first top step
+TOP_SENSITIVITY = 0.12   # sideways travel per top step
 
 # ---- Volume ----
 # "auto" = KDE's own shortcut (shows the OSD) on Plasma, the volume keys on
@@ -122,8 +128,9 @@ PANEL_SETTLE = 0.06       # amdgpu applies a new backlight value asynchronously
 
 # config keys -> the settings above (same names, lower case)
 _CONFIGURABLE = (
-    "TOUCHPAD_NAME", "LEFT_EDGE", "RIGHT_EDGE", "EDGE_WIDTH", "TOP_DEAD_ZONE",
-    "ACTIVATION", "SENSITIVITY", "VOLUME_BACKEND", "VOLUME_STEP", "POPUP",
+    "TOUCHPAD_NAME", "LEFT_EDGE", "RIGHT_EDGE", "TOP_EDGE", "EDGE_WIDTH", "TOP_DEAD_ZONE",
+    "ACTIVATION", "SENSITIVITY", "TOP_EDGE_HEIGHT", "TOP_CORNERS", "TOP_ACTIVATION",
+    "TOP_SENSITIVITY", "VOLUME_BACKEND", "VOLUME_STEP", "POPUP",
     "BRIGHTNESS_STEP", "MIN_BRIGHTNESS", "REMEMBER_BRIGHTNESS",
 )
 CONFIG_LOADED = None                              # path actually read, for --check
@@ -324,7 +331,8 @@ def migrate_config(template_path, out_path, extra_nits=None):
 class EdgeSwipe:
     """Turns raw touchpad events into on_step(zone, direction) calls.
 
-    zone is "LEFT" or "RIGHT"; direction is +1 (finger moved up) or -1 (down).
+    zone is "LEFT" or "RIGHT", direction +1 (finger moved up) or -1 (down);
+    or zone is "TOP", direction +1 (finger moved right) or -1 (left).
     """
 
     MULTI_KEYS = (
@@ -343,6 +351,13 @@ class EdgeSwipe:
         self.top_limit = y0 + h * TOP_DEAD_ZONE
         self.activation = h * ACTIVATION
         self.sensitivity = h * SENSITIVITY
+        self.top_on = TOP_EDGE != "none"
+        self.top_max = y0 + h * TOP_EDGE_HEIGHT
+        self.top_leave = self.top_max + h * TOP_EDGE_HEIGHT * 0.75   # downward drift allowed
+        corner = max(TOP_CORNERS, EDGE_WIDTH)     # never overlaps the side strips
+        self.top_left, self.top_right = x0 + w * corner, x0 + w * (1 - corner)
+        self.top_activation = w * TOP_ACTIVATION
+        self.top_sensitivity = w * TOP_SENSITIVITY
         self.on_step = on_step
         self.reset()
 
@@ -404,6 +419,9 @@ class EdgeSwipe:
         g = self.gesture
 
         if g is None:                             # decide where the touch began
+            if self.top_on and y <= self.top_max and self.top_left <= x <= self.top_right:
+                self.gesture = {"zone": "TOP", "x0": x, "last": x, "armed": False}
+                return
             if y < self.top_limit:                # top corners belong to NumberPad
                 self.blocked = True
                 return
@@ -415,6 +433,10 @@ class EdgeSwipe:
                 self.blocked = True               # middle of the pad: normal use
                 return
             self.gesture = {"zone": zone, "y0": y, "last": y, "acc": 0, "armed": False}
+            return
+
+        if g["zone"] == "TOP":
+            self._top_frame(g, x, y)
             return
 
         if (g["zone"] == "LEFT" and x > self.left_max + self.slack) or \
@@ -442,6 +464,19 @@ class EdgeSwipe:
         elif g["acc"] <= -self.sensitivity:       # finger moved up
             g["acc"] = 0
             self.on_step(g["zone"], +1)
+
+    def _top_frame(self, g, x, y):
+        if y > self.top_leave:                    # moving down the pad: normal use
+            self.blocked = True
+            self.gesture = None
+        elif not g["armed"]:                      # deliberate-swipe gate
+            if abs(x - g["x0"]) >= self.top_activation:
+                g["armed"] = True
+                g["last"] = x
+                self.on_step("TOP", +1 if x > g["x0"] else -1)
+        elif abs(x - g["last"]) >= self.top_sensitivity:
+            self.on_step("TOP", +1 if x > g["last"] else -1)
+            g["last"] = x
 
 
 # ---------------- helpers ----------------
@@ -715,6 +750,8 @@ def notify_command(kind, percent, muted=False, replace_id=None, can_replace=True
         level = "muted" if muted or percent == 0 else \
             "low" if percent < 34 else "medium" if percent < 67 else "high"
         icon, title = f"audio-volume-{level}", "Volume"
+    elif kind == "keyboard_light":
+        icon, title = "keyboard-brightness", "Keyboard light"
     else:
         icon, title = "display-brightness", "Brightness"
     tag = f"trackpad-edges-{kind}"
@@ -814,8 +851,8 @@ def read_volume(user, method):
     return None
 
 
-class Volume:
-    """Applies volume steps off the touchpad thread, merging quick ones into one change."""
+class StepWorker:
+    """Applies steps off the touchpad thread, merging quick ones into one change."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -838,8 +875,10 @@ class Volume:
                 try:
                     self.apply(n)
                 except Exception as e:
-                    log(f"volume error: {e!r}")
+                    log(f"{type(self).__name__} error: {e!r}")
 
+
+class Volume(StepWorker):
     def apply(self, n):
         user = logged_in_user()
         method = volume_method(user)
@@ -871,6 +910,72 @@ def change_volume(direction):
     if _volume is None:
         _volume = Volume()
     _volume.step(direction)
+
+
+# ---- keyboard light ----
+
+KBD_LIGHTS = "/sys/class/leds/*kbd_backlight*"
+
+
+def keyboard_light():
+    """(sysfs dir, levels above off) of the keyboard backlight, or None."""
+    for led in sorted(glob.glob(KBD_LIGHTS)):
+        try:
+            top = int(Path(led, "max_brightness").read_text())
+        except (OSError, ValueError):
+            continue
+        if top > 0:
+            return led, top
+    return None
+
+
+def keyboard_light_level(current, top, n):
+    """The level n steps away: one per step, or 10% on lights with many levels."""
+    return max(0, min(top, current + n * max(1, round(top / 10))))
+
+
+def set_keyboard_light(user, led, level):
+    """Set it through whoever owns it, so the desktop's slider follows.
+
+    True if the desktop shows its own popup.
+    """
+    if user and plasma_running(user[0]):
+        method = "setKeyboardBrightness" + ("Silent" if POPUP == "none" else "")
+        if run_as(user, "dbus-send", "--print-reply",
+                  "--dest=org.kde.Solid.PowerManagement",
+                  "/org/kde/Solid/PowerManagement/Actions/KeyboardBrightnessControl",
+                  "org.kde.Solid.PowerManagement.Actions.KeyboardBrightnessControl." + method,
+                  f"int32:{level}") is not None:
+            return True
+    # GNOME, Cinnamon and others listen to UPower; plain sysfs if it isn't there
+    _run(["busctl", "call", "org.freedesktop.UPower", "/org/freedesktop/UPower/KbdBacklight",
+          "org.freedesktop.UPower.KbdBacklight", "SetBrightness", "i", str(level)])
+    path = Path(led, "brightness")
+    if int(path.read_text()) != level:
+        path.write_text(str(level))
+    return False
+
+
+class KeyboardLight(StepWorker):
+    def apply(self, n):
+        found = keyboard_light()
+        if not found:
+            return
+        led, top = found
+        level = keyboard_light_level(int(Path(led, "brightness").read_text()), top, n)
+        user = logged_in_user()
+        if not set_keyboard_light(user, led, level) and user and POPUP != "none":
+            notify(user, "keyboard_light", round(level / top * 100))
+
+
+_keyboard = None
+
+
+def change_keyboard_light(direction):
+    global _keyboard
+    if _keyboard is None:
+        _keyboard = KeyboardLight()
+    _keyboard.step(direction)
 
 
 # ---- brightness ----
@@ -1750,11 +1855,13 @@ screens = None
 
 
 def on_step(zone, direction):
-    action = LEFT_EDGE if zone == "LEFT" else RIGHT_EDGE
+    action = {"LEFT": LEFT_EDGE, "RIGHT": RIGHT_EDGE, "TOP": TOP_EDGE}[zone]
     if action == "brightness":
         screens.step(direction)
     elif action == "volume":                      # needs the user's audio session
         change_volume(direction)
+    elif action == "keyboard_light":
+        change_keyboard_light(direction)
 
 
 # ---------------- manual / diagnostic modes ----------------
@@ -2094,7 +2201,10 @@ def check():
     vm = volume_method(user)
     row("volume", f"{vm or 'none'}  popup: {volume_popup(vm)}" if user else "after login")
     row("brightness", f"{brightness_method(user)} + ddcutil  popup: {brightness_popup(user)}")
-    for edge, action in (("left edge", LEFT_EDGE), ("right edge", RIGHT_EDGE)):
+    light = keyboard_light()
+    row("keyboard", f"{light[0]}  {light[1] + 1} levels" if light else "no keyboard light found")
+    for edge, action in (("left edge", LEFT_EDGE), ("right edge", RIGHT_EDGE),
+                         ("top edge", TOP_EDGE)):
         row(edge, action)
     if user and "notify-send" in (volume_popup(vm), brightness_popup(user)):
         if not shutil.which("notify-send"):

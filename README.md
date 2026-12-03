@@ -6,12 +6,14 @@ Zenbook-style edge swipes for Linux touchpads:
 - **Right edge**: slide up/down to change the **brightness** of the laptop screen
   *and* any external monitors (via DDC/CI), matched by real brightness in nits
   so every screen looks equally bright
+- **Top edge**: slide right/left to turn the **keyboard light** up/down, or off
 
 It is one small Python process that sleeps until you touch the pad. It runs as
 a system service, so brightness works even at the login screen, and it
 **remembers your last brightness** across reboots, logins and suspend.
 
-Touches that start in the top 20% of the pad are ignored, so it plays nicely
+Side swipes that start in the top 20% of the pad are ignored, and the top edge
+leaves both corners (17% each) alone, so it plays nicely
 with the [ASUS NumberPad driver](https://github.com/asus-linux-drivers/asus-numberpad-driver).
 Two-finger gestures and normal pointer use in the middle of the pad are never
 touched.
@@ -85,7 +87,8 @@ ones you're most likely to change:
 
 ```ini
 touchpad_name = ELAN.*Touchpad    # only if --check picked the wrong device
-right_edge = brightness           # or volume / none
+right_edge = brightness           # or volume / keyboard_light / none
+top_edge = keyboard_light         # or none to turn it off
 sensitivity = 0.018               # smaller = faster
 top_dead_zone = 0                 # no NumberPad? use the whole edge
 popup = auto                      # or none
@@ -152,8 +155,10 @@ session       alice (uid 1000, session 2, wayland)
 desktop       kde (logind says 'KDE')
 volume        kde  popup: Plasma OSD
 brightness    kde + ddcutil  popup: Plasma OSD
+keyboard      /sys/class/leds/asus::kbd_backlight  4 levels
 left edge     volume
 right edge    brightness
+top edge      keyboard_light
 ```
 
 - **`--check` is an unknown option**: the old version is still installed. Run
@@ -162,6 +167,7 @@ right edge    brightness
   Set `touchpad_name` to a regex for yours.
 - **Swipes do nothing**: check `journalctl -u trackpad-edges -f` while you
   swipe. Start in the bottom 80% of the very edge (the outer 7%).
+  For the keyboard light, start in the top 8%, away from the corners.
 - **`session none` while logged in**: logind doesn't see a graphical session
   on seat0 (`loginctl list-sessions`). Volume only works for that session.
 - **Volume does nothing**: run `wpctl status` as your user. If you use

@@ -107,10 +107,110 @@ class SwipeTest(unittest.TestCase):
         self.assertEqual(Pad((1266, 5676), (1096, 4758)).swipe(1300, 1096 + int(h * 0.1), 4500), [])
 
 
+class TopEdgeTest(unittest.TestCase):
+    def setUp(self):
+        reset_settings()
+
+    def slide(self, x0, x1, y=30, y1=None):
+        p = Pad()
+        p.frame(x0, y, down=True)
+        for i in range(1, 101):
+            p.frame(round(x0 + (x1 - x0) * i / 100), round(y + ((y1 or y) - y) * i / 100))
+        p.frame(x1, y1 or y, down=False)
+        return p.steps
+
+    def test_right_is_up_left_is_down(self):
+        self.assertEqual(self.slide(200, 700), [("TOP", +1)] * 4)    # 6%, then every 12%
+        self.assertEqual(self.slide(800, 300), [("TOP", -1)] * 4)
+
+    def test_tap_and_small_moves_do_nothing(self):
+        self.assertEqual(self.slide(400, 450), [])
+
+    def test_numberpad_corners_are_free(self):
+        self.assertEqual(self.slide(100, 700), [])
+        self.assertEqual(self.slide(900, 300), [])
+
+    def test_below_the_strip_or_moving_down_is_normal_use(self):
+        self.assertEqual(self.slide(200, 700, y=100), [])
+        self.assertEqual(self.slide(400, 600, y=30, y1=900), [])
+
+    def test_two_fingers_do_nothing(self):
+        p = Pad()
+        p.frame(200, 30, down=True, fingers=1)
+        for x in range(210, 800, 10):
+            p.frame(x, 30)
+        self.assertEqual(p.steps, [])
+
+    def test_can_be_turned_off(self):
+        with mock.patch.object(te, "TOP_EDGE", "none"):
+            self.assertEqual(self.slide(200, 700), [])
+
+    def test_back_and_forth(self):
+        p = Pad()
+        p.frame(300, 30, down=True)
+        for x in list(range(310, 501, 10)) + list(range(490, 299, -10)):
+            p.frame(x, 30)
+        self.assertEqual([d for _, d in p.steps], [1, 1, -1])
+
+
+class KeyboardLightTest(unittest.TestCase):
+    def setUp(self):
+        reset_settings()
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.led = Path(d.name, "asus::kbd_backlight")
+        self.led.mkdir()
+        (self.led / "max_brightness").write_text("3\n")
+        (self.led / "brightness").write_text("1\n")
+        patch = mock.patch.object(te, "KBD_LIGHTS", d.name + "/*kbd_backlight*")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def apply(self, n, plasma, run_as="", user=(1000, "alice")):
+        light = te.KeyboardLight.__new__(te.KeyboardLight)
+        with mock.patch.object(te, "logged_in_user", return_value=user), \
+                mock.patch.object(te, "plasma_running", return_value=plasma), \
+                mock.patch.object(te, "run_as", return_value=run_as) as call, \
+                mock.patch.object(te, "_run", return_value=None), \
+                mock.patch.object(te, "notify") as notify:
+            light.apply(n)
+        return call, notify
+
+    def level(self):
+        return int((self.led / "brightness").read_text())
+
+    def test_levels(self):
+        self.assertEqual(te.keyboard_light_level(1, 3, 1), 2)
+        self.assertEqual(te.keyboard_light_level(3, 3, 1), 3)
+        self.assertEqual(te.keyboard_light_level(1, 3, -5), 0)
+        self.assertEqual(te.keyboard_light_level(0, 1, 1), 1)         # on/off only
+        self.assertEqual(te.keyboard_light_level(100, 255, 1), 126)
+
+    def test_plasma_owns_it(self):
+        call, notify = self.apply(1, plasma=True)
+        self.assertIn("int32:2", call.call_args[0])
+        self.assertEqual(self.level(), 1)          # left to Plasma
+        notify.assert_not_called()                 # Plasma shows its own popup
+
+    def test_sysfs_fallback_with_popup(self):
+        _, notify = self.apply(2, plasma=False)
+        self.assertEqual(self.level(), 3)
+        self.assertEqual(notify.call_args[0][1:], ("keyboard_light", 100))
+        self.apply(1, plasma=True, run_as=None)    # Plasma refused: still works
+        self.apply(-9, plasma=False, user=None)    # login screen
+        self.assertEqual(self.level(), 0)
+
+    def test_no_light_is_fine(self):
+        with mock.patch.object(te, "KBD_LIGHTS", "/nonexistent/*"):
+            self.assertIsNone(te.keyboard_light())
+            self.apply(1, plasma=False)
+
+
 class SameAsOldVersionTest(unittest.TestCase):
     """The committed 1.0 detector and this one give identical steps on a 0-based pad."""
 
     def test_identical_steps(self):
+        reset_settings()
         import random
         import subprocess
         import importlib.util
@@ -148,7 +248,7 @@ class SameAsOldVersionTest(unittest.TestCase):
                 evs += [Ev(e.EV_KEY, e.BTN_TOUCH, 0), Ev(e.EV_SYN, e.SYN_REPORT, 0)]
                 for ev in evs:
                     det.feed(ev)
-                got[name] = out
+                got[name] = [step for step in out if step[0] != "TOP"]   # new since 1.0
             self.assertEqual(got["old"], got["new"], f"trial {trial}")
 
 

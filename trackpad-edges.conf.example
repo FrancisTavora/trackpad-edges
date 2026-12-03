@@ -7,15 +7,20 @@
 # Empty = found automatically by its capabilities.
 touchpad_name =
 
-# What each edge does: volume, brightness or none.
+# What each edge does: volume, brightness, keyboard_light or none.
 left_edge = volume
 right_edge = brightness
+top_edge = keyboard_light   # slide right = brighter, left = dimmer / off
 
 # Touch zones, as fractions of the touchpad size.
 edge_width = 0.07       # width of the left/right strips
 top_dead_zone = 0.20    # touches starting in the top 20% are ignored (NumberPad; 0 = off)
 activation = 0.03       # vertical travel before the first step
 sensitivity = 0.018     # vertical travel per step (smaller = faster)
+top_edge_height = 0.08  # height of the top strip
+top_corners = 0.17      # its left and right ends stay free for the NumberPad
+top_activation = 0.06   # sideways travel before the first top step
+top_sensitivity = 0.12  # sideways travel per top step
 
 # Volume: auto = KDE's shortcut on Plasma, the volume keys on GNOME,
 # otherwise wpctl (PipeWire), otherwise pactl (PulseAudio).
